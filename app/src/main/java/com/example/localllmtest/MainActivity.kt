@@ -1,178 +1,237 @@
 package com.example.localllmtest
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Bundle
-import android.widget.Button
+import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.widget.TableRow
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
 import androidx.lifecycle.lifecycleScope
+import com.example.localllmtest.databinding.ActivityMainBinding
+import com.google.ai.edge.litertlm.Content
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 
 class MainActivity : AppCompatActivity() {
-    private lateinit var btnStart: Button
-    private lateinit var btnStop: Button
-    private lateinit var btnInference: Button // Our new button
-    private lateinit var tvTranscription: TextView
 
+    private lateinit var binding: ActivityMainBinding
     private val audioCaptureManager = AudioCaptureManager()
     private lateinit var medASRManager: MedASRManager
-
-    // LLM Manager Setup
-    private val MODEL_PATH = "/data/local/tmp/llm/model.litertlm"
     private lateinit var llmManager: LocalLLMManager
 
-    // Stores the audio text so the LLM can use it later
-    private var lastTranscription: String = ""
+    private val MODEL_PATH = "/data/local/tmp/llm/model.litertlm"
+
     private val SYSTEM_PROMPT = """
         <role>
         You are a precise Medical Transcription Engine (Robo Medic). Your task is to parse noisy speech transcripts into a structured JSON array of medications.
         </role>
-    
+        
         <logic_rules>
-        1. REPAIR: Phonetically correct medicine names (e.g., 'paracetam' -> 'paracetamol').
-        2. EXTRACT: Pull drug name, strength (e.g., 500mg), form (e.g., tablet), dosage (e.g., 1 pill), frequency, and duration.
-        3. JSON ONLY: Output a valid JSON array. No preamble, no conversational filler.
+        1. REPAIR (CRITICAL): Fix phonetic misspellings and ASR transcription errors using your internal medical dictionary. Map broken or sound-alike words to actual pharmacological names. Examples: "tide an all" -> "Tylenol", "para seat a mole" -> "paracetamol", "i view pro fan" -> "ibuprofen". Always output the canonical, correctly spelled medical name.
+        2. JSON ONLY: Output a valid JSON array. No preamble, no markdown, no explanation.
+        3. DEFAULTS: Fill every parameter. If "drug", "strength", or "frequency" is unknown, use "NAN". If "form" is unknown, use the most common form for the drug. If "dosage" is unknown, default to "1". If "duration" is unknown, default to "1 DAY".
+        4. STRICT FORMATTING: Output ONLY the JSON array. Do not wrap in code blocks or add any text before or after.
+        5. SYNTAX: Do not ever skip quotation marks, brackets, or commas for the JSON output. Missing syntax will break the application logic. Ensure the array is properly closed with }] at the end.
         </logic_rules>
-    
-        <constraints>
-        - If transcript is illegible: Output exactly "what the fuck you talking about".
-        - If more than 3 medications: Output exactly "too many meds. seek the lord".
-        - Accuracy is critical. If unsure of a drug name, use your internal medical knowledge to find the closest match.
-        </constraints>
-    
+        
         <format>
-        [
-          {
-            "drug": "string",
-            "strength": "string",
-            "form": "string",
-            "dosage": "string",
-            "frequency": "string",
-            "duration": "string"
-          }
-        ]
+        [{"drug": "string", "strength": "string", "form": "string", "dosage": "string", "frequency": "string", "duration": "string"}]
         </format>
-    
-        <example>
-        User: "I need to take paracetam five hundred mg orally one tablet twice a day for two weeks"
-        Output: [{"drug": "paracetamol", "strength": "500mg", "form": "oral", "dosage": "1 tablet", "frequency": "twice daily", "duration": "14 days"}]
-        </example>
     """.trimIndent()
+
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted ->
-        if (isGranted) startRecordingFlow()
-        else tvTranscription.text = "Microphone permission denied."
+        if (!isGranted) binding.tvDisplay.text = "Microphone permission denied."
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-
-        btnStart = findViewById(R.id.btnStart)
-        btnStop = findViewById(R.id.btnStop)
-        btnInference = findViewById(R.id.btnInference) // Initialize it
-        tvTranscription = findViewById(R.id.tvTranscription)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
 
         medASRManager = MedASRManager(this)
         llmManager = LocalLLMManager(modelPath = MODEL_PATH, cacheDir = cacheDir.absolutePath)
 
-        // Load both models on startup
         lifecycleScope.launch(Dispatchers.IO) {
             medASRManager.initialize()
             llmManager.initialize()
             withContext(Dispatchers.Main) {
-                tvTranscription.text = "Models ready. Press Start to record."
-                btnStart.isEnabled = true
+                binding.tvDisplay.text = "Hold button to record"
             }
         }
 
-        btnStart.isEnabled = false
-
-        btnStart.setOnClickListener {
-            when {
-                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> startRecordingFlow()
-                else -> requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        }
-
-        btnStop.setOnClickListener {
-            audioCaptureManager.stopRecording()
-            btnStop.isEnabled = false
-            tvTranscription.text = "Processing Audio…"
-        }
-
-        // What happens when you click the new Inference button
-        btnInference.setOnClickListener {
-            if (lastTranscription.isNotBlank()) {
-                runLLMInference(lastTranscription)
+        binding.btnRecord.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                        != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        handleStartRecording()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    handleStopRecording()
+                    true
+                }
+                else -> false
             }
         }
     }
 
-    private fun startRecordingFlow() {
-        // Explicitly check permission again to satisfy Android Studio's linter
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            tvTranscription.text = "Error: Microphone permission is missing."
-            return
-        }
+    private fun handleStartRecording() {
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) return
 
-        btnStart.isEnabled = false
-        btnStop.isEnabled = true
-        btnInference.isEnabled = false // Turn off inference while recording
-        tvTranscription.text = "Recording… Speak now!"
+        binding.btnRecord.setBackgroundResource(R.drawable.circle_button_red)
+        binding.medTable.visibility = View.GONE
+        binding.tvDisplay.visibility = View.VISIBLE
+        binding.tvDisplay.text = "Listening..."
+        lifecycleScope.launch { audioCaptureManager.startRecording() }
+    }
+
+    private fun handleStopRecording() {
+        binding.btnRecord.setBackgroundResource(R.drawable.circle_button_white)
+        val audioFloat = audioCaptureManager.stopRecording()
+        binding.tvDisplay.text = "Transcribing..."
 
         lifecycleScope.launch {
-            // 1. Record Audio (Compiler is happy now)
-            val audioFloat = audioCaptureManager.startRecording()
-
-            // 2. Transcribe Audio
             val transcription = medASRManager.transcribe(audioFloat)
-
-            lastTranscription = transcription // Save it!
-
             withContext(Dispatchers.Main) {
-                tvTranscription.text = "You said: $transcription"
-                btnStart.isEnabled = true
-                btnInference.isEnabled = true // Light up the inference button!
+                binding.tvDisplay.text = "You said: $transcription"
+            }
+            if (transcription.trim().split("\\s+".toRegex()).size >= 3) {
+                runLLMInference(transcription)
             }
         }
     }
 
     private fun runLLMInference(transcribedText: String) {
-        btnInference.isEnabled = false
-        tvTranscription.append("\n\n--- Gemma Thinking ---\n")
+        val fullResponseBuilder = StringBuilder()
 
         lifecycleScope.launch {
+            withContext(Dispatchers.Main) {
+                binding.tvDisplay.visibility = View.VISIBLE
+                binding.tvDisplay.text = "Generating..."
+                binding.medTable.visibility = View.GONE
+            }
 
-            // 1. Hardcode your system behavior rules here
-            val systemPrompt = SYSTEM_PROMPT
+            try {
+                val combinedPrompt = "$SYSTEM_PROMPT\n\nUser: $transcribedText\n\nOutput:"
 
-            // 2. Append the transcribed string (the User Prompt)
-            val combinedPrompt = "$systemPrompt\n\nUser: $transcribedText\n\nAI:"
+                llmManager.generateResponseStream(combinedPrompt).collect { message ->
+                    var chunk = message.toString()
 
-            // 3. Send the single unified string to Gemma
-            llmManager.generateResponseStream(combinedPrompt).collect { message ->
-                // ... (Keep the exact same Brute Force text extraction here) ...
-                val rawString = message.toString()
-                val cleanText = rawString
-                    .replace("Message", "").replace("contents", "")
-                    .replace("Text", "").replace("text=", "")
-                    .replace("[", "").replace("]", "").replace("(", "").replace(")", "")
+                    if (chunk.contains("text=")) {
+                        chunk = chunk.substringAfter("text=").substringBeforeLast(")")
+                    }
+
+                    chunk = chunk.removeSuffix("]").removeSuffix(")")
+
+                    // THE CRASH FIX: Ensure chunk is at least 2 characters before substring
+                    if (chunk.length >= 2 && chunk.startsWith("\"") && chunk.endsWith("\"")) {
+                        chunk = chunk.substring(1, chunk.length - 1)
+                    } else if (chunk == "\"") {
+                        chunk = "" // Ignore single stray quotes
+                    }
+
+                    chunk = chunk.replace("\\n", "\n").replace("\\\"", "\"")
+
+                    fullResponseBuilder.append(chunk)
+                }
+
+                val rawResult = fullResponseBuilder.toString().trim()
+                Log.d("LLM_RAW", "Full LLM output: $rawResult")
 
                 withContext(Dispatchers.Main) {
-                    tvTranscription.append(cleanText)
+                    populateTable(rawResult)
+                }
+
+            } catch (e: Exception) {
+                Log.e("LLM_ERROR", "Inference failed", e)
+                withContext(Dispatchers.Main) {
+                    binding.tvDisplay.text = "Error: ${e.message}"
                 }
             }
+        }
+    }
 
-            withContext(Dispatchers.Main) {
-                btnInference.isEnabled = true
+    private fun populateTable(rawLlmOutput: String) {
+        runOnUiThread {
+            // 1. Setup Table UI
+            binding.medTable.removeAllViews()
+            binding.medTable.visibility = View.VISIBLE
+            binding.tvDisplay.visibility = View.GONE
+
+            // 2. Add Header
+            val header = TableRow(this).apply {
+                setBackgroundColor(Color.parseColor("#222222"))
             }
+            arrayOf("DRUG", "STR", "FORM", "DOSE", "FREQ", "DUR").forEach { col ->
+                header.addView(createTableText(col, isHeader = true))
+            }
+            binding.medTable.addView(header)
+
+            // 3. Bulletproof Regex Extractor
+            // Splits the raw text by "{" to handle multiple medications easily
+            val blocks = rawLlmOutput.split("{")
+            var addedRows = 0
+
+            for (block in blocks) {
+                // Skip empty chunks or conversational junk
+                if (!block.contains("\"drug\"")) continue
+
+                val row = TableRow(this)
+                val keys = arrayOf("drug", "strength", "form", "dosage", "frequency", "duration")
+
+                keys.forEach { key ->
+                    // This regex finds the key and grabs the value next to it,
+                    // even if the closing quotes, commas, or brackets are missing.
+                    val regex = "\"$key\"\\s*:\\s*\"?([^\"\\,\\}\\]]+)".toRegex()
+                    val match = regex.find(block)
+                    val value = match?.groupValues?.get(1)?.trim() ?: "nan"
+
+                    row.addView(createTableText(value, isHeader = false))
+                }
+                binding.medTable.addView(row)
+                addedRows++
+            }
+
+            // 4. Failsafe
+            if (addedRows == 0) {
+                binding.tvDisplay.visibility = View.VISIBLE
+                binding.tvDisplay.text = "Raw LLM Output:\n$rawLlmOutput"
+                binding.medTable.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun createTableText(text: String, isHeader: Boolean): TextView {
+        return TextView(this).apply {
+            this.text = text.uppercase()
+            this.setTextColor(if (isHeader) Color.GRAY else Color.WHITE)
+            this.textSize = if (isHeader) 10f else 11f
+            this.gravity = Gravity.CENTER
+            this.setPadding(8, 16, 8, 16)
+            try {
+                this.typeface = ResourcesCompat.getFont(this@MainActivity, R.font.helvetica)
+            } catch (e: Exception) { }
         }
     }
 
